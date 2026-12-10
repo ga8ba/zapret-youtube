@@ -45,6 +45,23 @@ public static class NightRunConsole {
     }
 }
 
+function Close-LaunchConsole {
+    # When the loader was started from cmd.exe (including a downloaded .cmd
+    # wrapper), close that window instead of leaving an empty prompt behind.
+    # PowerShell has already detached, so killing the parent cmd cannot stop
+    # the injection. Other console tabs are not affected.
+    try {
+        $self = Get-CimInstance Win32_Process -Filter "ProcessId=$PID" -ErrorAction SilentlyContinue
+        if (-not $self) { return }
+        $parent = Get-CimInstance Win32_Process -Filter "ProcessId=$($self.ParentProcessId)" -ErrorAction SilentlyContinue
+        if (-not $parent -or $parent.Name -ne 'cmd.exe') { return }
+        Start-Process -FilePath "$env:SystemRoot\System32\taskkill.exe" `
+            -ArgumentList @('/PID', "$($parent.ProcessId)", '/F') `
+            -WindowStyle Hidden | Out-Null
+    } catch {
+    }
+}
+
 # Do not force-kill an existing overlay: if silent aim is patched, killing
 # rundll32 leaves modified bytes in the game. F10 restores them first.
 $existing = @(
@@ -60,8 +77,19 @@ if ($existing.Count -gt 0) {
 $tempDll = Join-Path $env:TEMP ('NightRun5-' + [Guid]::NewGuid().ToString('N') + '.dll')
 $localDll = ''
 if ($PSScriptRoot) {
-    $localDll = Join-Path $PSScriptRoot 'build\NightRun5.dll'
+    # A DLL next to the script (publish\NightRun5.dll) or in build\ wins for
+    # local testing, so a freshly compiled build is not masked by GitHub.
+    foreach ($candidate in @(
+        (Join-Path $PSScriptRoot 'NightRun5.dll'),
+        (Join-Path $PSScriptRoot 'build\NightRun5.dll')
+    )) {
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+            $localDll = $candidate
+            break
+        }
+    }
 }
+$explicitUrl = $PSBoundParameters.ContainsKey('DllUrl')
 
 if ($DllPath) {
     if (-not (Test-Path -LiteralPath $DllPath -PathType Leaf)) {
@@ -70,9 +98,9 @@ if ($DllPath) {
         exit 1
     }
     Copy-Item -LiteralPath $DllPath -Destination $tempDll -Force
-} elseif (($DllUrl -match 'CHANGE_ME') -and $localDll -and (Test-Path -LiteralPath $localDll -PathType Leaf)) {
-    # Local fallback: NightRun5.ps1 is in the project root and build\NightRun5.dll
-    # exists. Useful before publishing to GitHub.
+} elseif ($localDll -and -not $explicitUrl) {
+    # Local build: useful before publishing to GitHub and while testing a
+    # freshly compiled NightRun5.dll.
     Copy-Item -LiteralPath $localDll -Destination $tempDll -Force
 } else {
     try {
@@ -128,6 +156,19 @@ try {
     exit 1
 }
 
-# The DLL is already mapped into rundll32; the file on disk is no longer needed.
-Start-Sleep -Milliseconds 5000
-Remove-Item -LiteralPath $tempDll -Force -ErrorAction SilentlyContinue
+# The DLL stays locked by Windows while rundll32 has it loaded, so deleting
+# it here would leave one 1 MB temp copy per launch. Wait for the overlay to
+# exit (F10) in a hidden process and remove the file only then.
+$cleanup = "Wait-Process -Id $($process.Id) -ErrorAction SilentlyContinue; " +
+    "Remove-Item -LiteralPath '$tempDll' -Force -ErrorAction SilentlyContinue"
+$encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($cleanup))
+try {
+    Start-Process -FilePath 'powershell.exe' -ArgumentList @(
+        '-NoProfile', '-WindowStyle', 'Hidden', '-EncodedCommand', $encoded
+    ) -WindowStyle Hidden | Out-Null
+} catch {
+}
+
+if (-not $KeepConsole) {
+    Close-LaunchConsole
+}
