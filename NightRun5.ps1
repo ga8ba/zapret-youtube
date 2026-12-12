@@ -5,21 +5,31 @@
 #   NightRun5.dll
 #
 # Then run:
-#   powershell -NoProfile -ExecutionPolicy Bypass -Command "iwr -UseBasicParsing 'https://raw.githubusercontent.com/ga8ba/zapret-youtube/refs/heads/main/NightRun5.ps1' -OutFile "$env:TEMP\NightRun5.ps1"; & "$env:TEMP\NightRun5.ps1"; Remove-Item "$env:TEMP\NightRun5.ps1" -Force"
+#   powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; $u='https://raw.githubusercontent.com/ga8ba/zapret-youtube/refs/heads/main/NightRun5.ps1'; $p=Join-Path $env:TEMP ('NightRun5-' + [guid]::NewGuid().ToString('N') + '.ps1'); try { iwr -UseBasicParsing $u -OutFile $p; & $p } finally { Remove-Item $p -Force -ErrorAction SilentlyContinue }"
 #
-# If your repository is different, change $DllUrl below and the URL in the
-# command above. The driver and mapper are embedded in NightRun5.dll.
+# The driver and mapper are embedded in the DLL.
 
 [CmdletBinding()]
 param(
-    [string]$DllUrl = 'https://github.com/ga8ba/zapret-youtube/raw/refs/heads/main/NightRun5.dll',
+    # Repository and branch that host NightRun5.dll.
+    [string]$Repo = 'ga8ba/zapret-youtube',
+    [string]$Branch = 'main',
+    # Explicit DLL URL. Overrides -Repo/-Branch.
+    [string]$DllUrl = '',
     # Local test path, for example: -DllPath .\build\NightRun5.dll
     [string]$DllPath = '',
-    [switch]$KeepConsole
+    [switch]$KeepConsole,
+    # Download and validate the DLL, then exit without launching rundll32.
+    [switch]$VerifyOnly
 )
 
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+$dllName = 'NightRun5.dll'
+if (-not $DllUrl) {
+    $DllUrl = "https://github.com/$Repo/raw/refs/heads/$Branch/$dllName"
+}
 
 function Test-Admin {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -62,30 +72,57 @@ function Close-LaunchConsole {
     }
 }
 
+function Remove-StaleLoaderFiles {
+    # Older loader copies could leave one NightRun5-<guid>.dll per launch when
+    # the one-shot cleanup lost the race with rundll32. A loaded DLL cannot be
+    # deleted, so this only removes files that no running overlay still owns.
+    $tempRoot = [IO.Path]::GetTempPath()
+    foreach ($pattern in @('NightRun5-*.dll', 'NightRun5-mapper.log')) {
+        Get-ChildItem -LiteralPath $tempRoot -Filter $pattern -File -ErrorAction SilentlyContinue |
+            ForEach-Object {
+                Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
+            }
+    }
+}
+
 # Do not force-kill an existing overlay: if silent aim is patched, killing
 # rundll32 leaves modified bytes in the game. F10 restores them first.
 $existing = @(
     Get-CimInstance Win32_Process -Filter "Name='rundll32.exe'" -ErrorAction SilentlyContinue |
         Where-Object { $_.CommandLine -and $_.CommandLine -match '(?i)NightRun5' }
 )
-if ($existing.Count -gt 0) {
+if (-not $VerifyOnly -and $existing.Count -gt 0) {
     Write-Host 'NightRun5 уже запущен. Нажми F10 в игре и запусти команду снова.' -ForegroundColor Yellow
     if ($KeepConsole) { Read-Host 'Enter для выхода' }
     exit 1
 }
 
+Remove-StaleLoaderFiles
+
 $tempDll = Join-Path $env:TEMP ('NightRun5-' + [Guid]::NewGuid().ToString('N') + '.dll')
 $localDll = ''
 if ($PSScriptRoot) {
-    # A DLL next to the script (publish\NightRun5.dll) or in build\ wins for
-    # local testing, so a freshly compiled build is not masked by GitHub.
-    foreach ($candidate in @(
-        (Join-Path $PSScriptRoot 'NightRun5.dll'),
-        (Join-Path $PSScriptRoot 'build\NightRun5.dll')
-    )) {
-        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
-            $localDll = $candidate
-            break
+    # Prefer a local DLL only when the loader is not running from %TEMP%.
+    # The one-command loader saves the script there, and an old NightRun5.dll
+    # in %TEMP% must never mask the fresh download.
+    $scriptRoot = [IO.Path]::GetFullPath($PSScriptRoot)
+    $tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
+    $scriptRootCmp = $scriptRoot.TrimEnd('\')
+    $tempRootCmp = $tempRoot.TrimEnd('\')
+    $inTemp = (
+        $scriptRootCmp.Equals($tempRootCmp, [StringComparison]::OrdinalIgnoreCase) -or
+        $scriptRootCmp.StartsWith($tempRootCmp + '\', [StringComparison]::OrdinalIgnoreCase)
+    )
+    if (-not $inTemp) {
+        foreach ($candidate in @(
+            (Join-Path $scriptRoot $dllName),
+            (Join-Path $scriptRoot ('build\' + $dllName)),
+            (Join-Path $scriptRoot ('publish\' + $dllName))
+        )) {
+            if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+                $localDll = $candidate
+                break
+            }
         }
     }
 }
@@ -109,7 +146,7 @@ if ($DllPath) {
         $client.DownloadFile($DllUrl, $tempDll)
     } catch {
         Remove-Item -LiteralPath $tempDll -Force -ErrorAction SilentlyContinue
-        Write-Host ('Не удалось скачать NightRun5.dll: ' + $_.Exception.Message) -ForegroundColor Red
+        Write-Host ('Не удалось скачать ' + $dllName + ': ' + $_.Exception.Message) -ForegroundColor Red
         Write-Host "URL: $DllUrl" -ForegroundColor DarkGray
         if ($DllUrl -match 'CHANGE_ME') {
             Write-Host 'Укажи реальную ссылку в $DllUrl (начало NightRun5.ps1).' -ForegroundColor Yellow
@@ -122,9 +159,26 @@ if ($DllPath) {
 $downloaded = Get-Item -LiteralPath $tempDll -ErrorAction SilentlyContinue
 if (-not $downloaded -or $downloaded.Length -lt 300000) {
     Remove-Item -LiteralPath $tempDll -Force -ErrorAction SilentlyContinue
-    Write-Host 'Скачанный файл не похож на NightRun5.dll. Проверь DllUrl.' -ForegroundColor Red
+    Write-Host ('Скачанный файл не похож на ' + $dllName + '. Проверь DllUrl.') -ForegroundColor Red
     if ($KeepConsole) { Read-Host 'Enter для выхода' }
     exit 1
+}
+
+if ($VerifyOnly) {
+    $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $tempDll).Hash
+    $source = if ($DllPath) {
+        'DllPath: ' + $DllPath
+    } elseif ($localDll -and -not $explicitUrl) {
+        'local: ' + $localDll
+    } else {
+        'URL: ' + $DllUrl
+    }
+    Write-Host ('OK: ' + $source)
+    Write-Host ('DLL: ' + $tempDll)
+    Write-Host ('Size: ' + $downloaded.Length)
+    Write-Host ('SHA256: ' + $hash)
+    Remove-Item -LiteralPath $tempDll -Force -ErrorAction SilentlyContinue
+    exit 0
 }
 
 if (-not $KeepConsole) {
@@ -156,11 +210,55 @@ try {
     exit 1
 }
 
-# The DLL stays locked by Windows while rundll32 has it loaded, so deleting
-# it here would leave one 1 MB temp copy per launch. Wait for the overlay to
-# exit (F10) in a hidden process and remove the file only then.
-$cleanup = "Wait-Process -Id $($process.Id) -ErrorAction SilentlyContinue; " +
-    "Remove-Item -LiteralPath '$tempDll' -Force -ErrorAction SilentlyContinue"
+# The DLL stays locked by Windows while rundll32 has it loaded, so it cannot
+# be deleted immediately. Keep a hidden helper until the overlay exits, then
+# retry: a single shot can lose the race with UAC or a slow unmount and leave
+# a 1 MB temp copy behind.
+$env:NIGHTRUN5_CLEANUP_DLL = $tempDll
+$env:NIGHTRUN5_CLEANUP_PID = [string]$process.Id
+$cleanup = @'
+$ErrorActionPreference = 'SilentlyContinue'
+$path = $env:NIGHTRUN5_CLEANUP_DLL
+$waitPid = 0
+[void][int]::TryParse($env:NIGHTRUN5_CLEANUP_PID, [ref]$waitPid)
+if (-not $path) { exit 0 }
+
+# Wait until rundll32 has mapped the DLL. An exclusive open fails while the
+# image is loaded, so this avoids deleting the file before a slow injection.
+$mapped = $false
+for ($i = 0; $i -lt 300; $i++) {
+    if (-not (Test-Path -LiteralPath $path)) { exit 0 }
+    try {
+        $stream = [IO.File]::Open($path, [IO.FileMode]::Open,
+            [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+        $stream.Close()
+    } catch {
+        $mapped = $true
+        break
+    }
+    if ($waitPid -gt 0 -and -not (Get-Process -Id $waitPid -ErrorAction SilentlyContinue)) {
+        break
+    }
+    Start-Sleep -Milliseconds 200
+}
+if (-not $mapped) {
+    # UAC can return a different process object. Give the real rundll32 one
+    # short grace period; if it never maps the DLL, this was a failed launch.
+    Start-Sleep -Seconds 5
+}
+if ($waitPid -gt 0) {
+    Wait-Process -Id $waitPid -ErrorAction SilentlyContinue
+}
+for ($i = 0; $i -lt 43200; $i++) {
+    if (-not (Test-Path -LiteralPath $path)) { exit 0 }
+    try {
+        Remove-Item -LiteralPath $path -Force -ErrorAction Stop
+        exit 0
+    } catch {
+        Start-Sleep -Seconds 2
+    }
+}
+'@
 $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($cleanup))
 try {
     Start-Process -FilePath 'powershell.exe' -ArgumentList @(
@@ -168,6 +266,7 @@ try {
     ) -WindowStyle Hidden | Out-Null
 } catch {
 }
+Remove-Item Env:\NIGHTRUN5_CLEANUP_DLL, Env:\NIGHTRUN5_CLEANUP_PID -ErrorAction SilentlyContinue
 
 if (-not $KeepConsole) {
     Close-LaunchConsole
