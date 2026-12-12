@@ -28,7 +28,91 @@ $ErrorActionPreference = 'Stop'
 
 $dllName = 'NightRun5.dll'
 if (-not $DllUrl) {
-    $DllUrl = "https://github.com/zapret-youtube/raw/refs/heads/main/NightRun5.dll"
+    # Direct raw host: github.com/.../raw/... redirects here, and that redirect
+    # is a common point for "connection unexpectedly closed" errors.
+    $DllUrl = "https://raw.githubusercontent.com/$Repo/refs/heads/$Branch/$dllName"
+}
+
+function Get-RemoteDll {
+    param(
+        [string]$Url,
+        [string]$Destination,
+        # Empty for a custom URL: the API fallback must use the same repo.
+        [string]$ApiRepo = '',
+        [string]$ApiBranch = '',
+        [string]$ApiPath = ''
+    )
+
+    # Prefer the direct raw URL, keep the original as a fallback, and retry
+    # because GitHub occasionally closes a large download mid-transfer.
+    $sources = @($Url)
+    if ($Url -match '^https://github\.com/([^/]+)/([^/]+)/raw/(.+)$') {
+        $raw = 'https://raw.githubusercontent.com/' + $Matches[1] + '/' +
+            $Matches[2] + '/' + $Matches[3]
+        $sources = @($raw) + $sources
+    } elseif ($Url -match '^https://raw\.githubusercontent\.com/([^/]+)/([^/]+)/refs/heads/(.+)$') {
+        $sources += 'https://github.com/' + $Matches[1] + '/' +
+            $Matches[2] + '/raw/refs/heads/' + $Matches[3]
+    }
+
+    $lastError = 'неизвестная ошибка загрузки'
+    foreach ($source in ($sources | Select-Object -Unique)) {
+        for ($attempt = 1; $attempt -le 4; ++$attempt) {
+            Remove-Item -LiteralPath $Destination -Force -ErrorAction SilentlyContinue
+            try {
+                Invoke-WebRequest -UseBasicParsing -Uri $source -OutFile $Destination `
+                    -Headers @{ 'User-Agent' = 'NightRun5'; 'Cache-Control' = 'no-cache' } `
+                    -TimeoutSec 60 -ErrorAction Stop
+                $file = Get-Item -LiteralPath $Destination -ErrorAction Stop
+                if ($file.Length -lt 300000) {
+                    throw ('файл слишком маленький: ' + $file.Length)
+                }
+                return $source
+            } catch {
+                $lastError = $_.Exception.Message
+                Remove-Item -LiteralPath $Destination -Force -ErrorAction SilentlyContinue
+                if ($attempt -lt 4) {
+                    Start-Sleep -Seconds (2 * $attempt)
+                }
+            }
+        }
+    }
+
+    # GitHub API returns the file as base64 JSON. This bypasses raw binary
+    # downloads that some proxies/AV reset mid-transfer.
+    if ($ApiRepo -and $ApiBranch -and $ApiPath) {
+        try {
+            $headers = @{
+                'User-Agent' = 'NightRun5'
+                'Accept' = 'application/vnd.github+json'
+                'Cache-Control' = 'no-cache'
+            }
+            $metaUri = 'https://api.github.com/repos/' + $ApiRepo +
+                '/contents/' + $ApiPath + '?ref=' + [Uri]::EscapeDataString($ApiBranch)
+            $meta = Invoke-RestMethod -Uri $metaUri -Headers $headers `
+                -TimeoutSec 60 -ErrorAction Stop
+            if (-not $meta.sha) { throw 'GitHub API не вернул sha файла' }
+
+            $blobUri = 'https://api.github.com/repos/' + $ApiRepo +
+                '/git/blobs/' + $meta.sha
+            $blob = Invoke-RestMethod -Uri $blobUri -Headers $headers `
+                -TimeoutSec 60 -ErrorAction Stop
+            if ($blob.encoding -ne 'base64' -or -not $blob.content) {
+                throw 'GitHub API вернул пустой файл'
+            }
+
+            $bytes = [Convert]::FromBase64String(($blob.content -replace '\s', ''))
+            if ($bytes.Length -lt 300000) {
+                throw ('файл слишком маленький: ' + $bytes.Length)
+            }
+            [IO.File]::WriteAllBytes($Destination, $bytes)
+            return 'GitHub API'
+        } catch {
+            $lastError = $_.Exception.Message
+        }
+    }
+
+    throw $lastError
 }
 
 function Test-Admin {
@@ -141,9 +225,14 @@ if ($DllPath) {
     Copy-Item -LiteralPath $localDll -Destination $tempDll -Force
 } else {
     try {
-        $client = [System.Net.WebClient]::new()
-        $client.Headers['User-Agent'] = 'NightRun5'
-        $client.DownloadFile($DllUrl, $tempDll)
+        # The API fallback is only safe when the URL comes from -Repo/-Branch.
+        # A custom -DllUrl may point to another repository entirely.
+        $apiRepo = if ($explicitUrl) { '' } else { $Repo }
+        $source = Get-RemoteDll -Url $DllUrl -Destination $tempDll `
+            -ApiRepo $apiRepo -ApiBranch $Branch -ApiPath $dllName
+        if ($source -ne $DllUrl) {
+            Write-Host ('DLL скачана через резервный адрес: ' + $source) -ForegroundColor DarkGray
+        }
     } catch {
         Remove-Item -LiteralPath $tempDll -Force -ErrorAction SilentlyContinue
         Write-Host ('Не удалось скачать ' + $dllName + ': ' + $_.Exception.Message) -ForegroundColor Red
