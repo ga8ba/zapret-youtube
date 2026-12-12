@@ -30,7 +30,7 @@ $dllName = 'NightRun5.dll'
 if (-not $DllUrl) {
     # Direct raw host: github.com/.../raw/... redirects here, and that redirect
     # is a common point for "connection unexpectedly closed" errors.
-    $DllUrl = "https://raw.githubusercontent.com/$Repo/refs/heads/$Branch/$dllName"
+    $DllUrl = "https://raw.githubusercontent.com/zapret-youtube/refs/heads/main/NightRun5.dll"
 }
 
 function Get-RemoteDll {
