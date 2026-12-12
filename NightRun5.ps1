@@ -28,7 +28,7 @@ $ErrorActionPreference = 'Stop'
 
 $dllName = 'NightRun5.dll'
 if (-not $DllUrl) {
-    $DllUrl = "https://github.com/$Repo/raw/refs/heads/$Branch/$dllName"
+    $DllUrl = "https://github.com/zapret-youtube/raw/refs/heads/main/NightRun5.dll"
 }
 
 function Test-Admin {
