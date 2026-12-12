@@ -11,10 +11,7 @@
 
 [CmdletBinding()]
 param(
-    # Repository and branch that host NightRun5.dll.
-    [string]$Repo = 'ga8ba/zapret-youtube',
-    [string]$Branch = 'main',
-    # Explicit DLL URL. Overrides -Repo/-Branch.
+    # Explicit DLL URL. Overrides the repository below.
     [string]$DllUrl = '',
     # Local test path, for example: -DllPath .\build\NightRun5.dll
     [string]$DllPath = '',
@@ -24,95 +21,132 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-$dllName = 'NightRun5.dll'
-if (-not $DllUrl) {
-    # Direct raw host: github.com/.../raw/... redirects here, and that redirect
-    # is a common point for "connection unexpectedly closed" errors.
-    $DllUrl = "https://raw.githubusercontent.com/zapret-youtube/refs/heads/main/NightRun5.dll"
+# Repository that hosts NightRun5.dll. Keep owner and repository separate.
+# A merged "owner/repo" value was once published as just "zapret-youtube",
+# and raw.githubusercontent.com answered 403 because the owner was missing.
+$Owner = 'ga8ba'
+$Repository = 'zapret-youtube'
+$Branch = 'main'
+$DllName = 'NightRun5.dll'
+
+function Assert-NightRun5Dll {
+    param([string]$Path)
+
+    $file = Get-Item -LiteralPath $Path -ErrorAction Stop
+    if ($file.Length -lt 300000) {
+        throw ('файл слишком маленький: ' + $file.Length + ' байт')
+    }
+
+    $stream = [IO.File]::OpenRead($Path)
+    try {
+        $magic = New-Object byte[] 2
+        if ($stream.Read($magic, 0, 2) -ne 2 -or
+            $magic[0] -ne 0x4D -or $magic[1] -ne 0x5A) {
+            throw 'файл не похож на DLL (нет заголовка MZ)'
+        }
+    } finally {
+        $stream.Dispose()
+    }
+}
+
+function Get-GitHubApiDll {
+    param([string]$Destination)
+
+    # JSON/base64 from the GitHub API is not affected by proxies that reset
+    # large binary downloads, so it is used as a fallback.
+    $headers = @{
+        'User-Agent' = 'NightRun5'
+        'Accept' = 'application/vnd.github+json'
+        'Cache-Control' = 'no-cache'
+    }
+    $metaUri = 'https://api.github.com/repos/' + $Owner + '/' + $Repository +
+        '/contents/' + $DllName + '?ref=' + [Uri]::EscapeDataString($Branch)
+    $meta = Invoke-RestMethod -Uri $metaUri -Headers $headers `
+        -TimeoutSec 90 -ErrorAction Stop
+    if (-not $meta.sha) {
+        throw 'GitHub API не вернул sha файла'
+    }
+
+    $blobUri = 'https://api.github.com/repos/' + $Owner + '/' + $Repository +
+        '/git/blobs/' + $meta.sha
+    $blob = Invoke-RestMethod -Uri $blobUri -Headers $headers `
+        -TimeoutSec 90 -ErrorAction Stop
+    if ($blob.encoding -ne 'base64' -or -not $blob.content) {
+        throw 'GitHub API вернул пустой файл'
+    }
+
+    $bytes = [Convert]::FromBase64String(($blob.content -replace '\s', ''))
+    if ($bytes.Length -lt 300000) {
+        throw ('файл слишком маленький: ' + $bytes.Length + ' байт')
+    }
+    [IO.File]::WriteAllBytes($Destination, $bytes)
+    Assert-NightRun5Dll -Path $Destination
 }
 
 function Get-RemoteDll {
-    param(
-        [string]$Url,
-        [string]$Destination,
-        # Empty for a custom URL: the API fallback must use the same repo.
-        [string]$ApiRepo = '',
-        [string]$ApiBranch = '',
-        [string]$ApiPath = ''
-    )
+    param([string]$Destination)
 
-    # Prefer the direct raw URL, keep the original as a fallback, and retry
-    # because GitHub occasionally closes a large download mid-transfer.
-    $sources = @($Url)
-    if ($Url -match '^https://github\.com/([^/]+)/([^/]+)/raw/(.+)$') {
-        $raw = 'https://raw.githubusercontent.com/' + $Matches[1] + '/' +
-            $Matches[2] + '/' + $Matches[3]
-        $sources = @($raw) + $sources
-    } elseif ($Url -match '^https://raw\.githubusercontent\.com/([^/]+)/([^/]+)/refs/heads/(.+)$') {
-        $sources += 'https://github.com/' + $Matches[1] + '/' +
-            $Matches[2] + '/raw/refs/heads/' + $Matches[3]
+    $errors = New-Object 'System.Collections.Generic.List[string]'
+    $sources = New-Object 'System.Collections.Generic.List[string]'
+
+    if ($DllUrl) {
+        $sources.Add($DllUrl)
+        if ($DllUrl -match '^https://github\.com/([^/]+)/([^/]+)/raw/(.+)$') {
+            $raw = 'https://raw.githubusercontent.com/' + $Matches[1] + '/' +
+                $Matches[2] + '/' + $Matches[3]
+            if (-not $sources.Contains($raw)) {
+                $sources.Insert(0, $raw)
+            }
+        } elseif ($DllUrl -match '^https://raw\.githubusercontent\.com/([^/]+)/([^/]+)/refs/heads/(.+)$') {
+            $sources.Add('https://github.com/' + $Matches[1] + '/' +
+                $Matches[2] + '/raw/refs/heads/' + $Matches[3])
+        }
+    } else {
+        $raw = 'https://raw.githubusercontent.com/' + $Owner + '/' +
+            $Repository + '/refs/heads/' + $Branch + '/' + $DllName
+        $github = 'https://github.com/' + $Owner + '/' + $Repository +
+            '/raw/refs/heads/' + $Branch + '/' + $DllName
+        $jsdelivr = 'https://cdn.jsdelivr.net/gh/' + $Owner + '/' +
+            $Repository + '@' + $Branch + '/' + $DllName
+
+        $sources.Add($raw)
+        $sources.Add($github)
+        $sources.Add($jsdelivr)
     }
 
-    $lastError = 'неизвестная ошибка загрузки'
-    foreach ($source in ($sources | Select-Object -Unique)) {
-        for ($attempt = 1; $attempt -le 4; ++$attempt) {
+    foreach ($source in $sources) {
+        for ($attempt = 1; $attempt -le 3; ++$attempt) {
             Remove-Item -LiteralPath $Destination -Force -ErrorAction SilentlyContinue
             try {
                 Invoke-WebRequest -UseBasicParsing -Uri $source -OutFile $Destination `
                     -Headers @{ 'User-Agent' = 'NightRun5'; 'Cache-Control' = 'no-cache' } `
-                    -TimeoutSec 60 -ErrorAction Stop
-                $file = Get-Item -LiteralPath $Destination -ErrorAction Stop
-                if ($file.Length -lt 300000) {
-                    throw ('файл слишком маленький: ' + $file.Length)
-                }
+                    -TimeoutSec 90 -ErrorAction Stop
+                Assert-NightRun5Dll -Path $Destination
                 return $source
             } catch {
-                $lastError = $_.Exception.Message
+                $errors.Add($source + ' [' + $attempt + '/3]: ' + $_.Exception.Message)
                 Remove-Item -LiteralPath $Destination -Force -ErrorAction SilentlyContinue
-                if ($attempt -lt 4) {
+                if ($attempt -lt 3) {
                     Start-Sleep -Seconds (2 * $attempt)
                 }
             }
         }
     }
 
-    # GitHub API returns the file as base64 JSON. This bypasses raw binary
-    # downloads that some proxies/AV reset mid-transfer.
-    if ($ApiRepo -and $ApiBranch -and $ApiPath) {
+    if (-not $DllUrl) {
         try {
-            $headers = @{
-                'User-Agent' = 'NightRun5'
-                'Accept' = 'application/vnd.github+json'
-                'Cache-Control' = 'no-cache'
-            }
-            $metaUri = 'https://api.github.com/repos/' + $ApiRepo +
-                '/contents/' + $ApiPath + '?ref=' + [Uri]::EscapeDataString($ApiBranch)
-            $meta = Invoke-RestMethod -Uri $metaUri -Headers $headers `
-                -TimeoutSec 60 -ErrorAction Stop
-            if (-not $meta.sha) { throw 'GitHub API не вернул sha файла' }
-
-            $blobUri = 'https://api.github.com/repos/' + $ApiRepo +
-                '/git/blobs/' + $meta.sha
-            $blob = Invoke-RestMethod -Uri $blobUri -Headers $headers `
-                -TimeoutSec 60 -ErrorAction Stop
-            if ($blob.encoding -ne 'base64' -or -not $blob.content) {
-                throw 'GitHub API вернул пустой файл'
-            }
-
-            $bytes = [Convert]::FromBase64String(($blob.content -replace '\s', ''))
-            if ($bytes.Length -lt 300000) {
-                throw ('файл слишком маленький: ' + $bytes.Length)
-            }
-            [IO.File]::WriteAllBytes($Destination, $bytes)
+            Write-Host 'Пробую загрузку через GitHub API...' -ForegroundColor DarkGray
+            Get-GitHubApiDll -Destination $Destination
             return 'GitHub API'
         } catch {
-            $lastError = $_.Exception.Message
+            $errors.Add('GitHub API: ' + $_.Exception.Message)
         }
     }
 
-    throw $lastError
+    throw (($errors | Select-Object -Last 5) -join [Environment]::NewLine)
 }
 
 function Test-Admin {
@@ -169,13 +203,37 @@ function Remove-StaleLoaderFiles {
     }
 }
 
+function Test-OverlayRunning {
+    # A loaded NightRun5 image can be found in rundll32's module list. If the
+    # process is elevated, module enumeration can fail; in that case a locked
+    # NightRun5-*.dll in %TEMP% is the fallback signal.
+    foreach ($process in @(Get-Process -Name 'rundll32' -ErrorAction SilentlyContinue)) {
+        try {
+            foreach ($module in $process.Modules) {
+                if ($module.ModuleName -like 'NightRun5*.dll') {
+                    return $true
+                }
+            }
+        } catch {
+        }
+    }
+
+    $tempRoot = [IO.Path]::GetTempPath()
+    foreach ($file in @(Get-ChildItem -LiteralPath $tempRoot -Filter 'NightRun5-*.dll' -File -ErrorAction SilentlyContinue)) {
+        try {
+            $stream = [IO.File]::Open($file.FullName, [IO.FileMode]::Open,
+                [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+            $stream.Dispose()
+        } catch {
+            return $true
+        }
+    }
+    return $false
+}
+
 # Do not force-kill an existing overlay: if silent aim is patched, killing
 # rundll32 leaves modified bytes in the game. F10 restores them first.
-$existing = @(
-    Get-CimInstance Win32_Process -Filter "Name='rundll32.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -and $_.CommandLine -match '(?i)NightRun5' }
-)
-if (-not $VerifyOnly -and $existing.Count -gt 0) {
+if (-not $VerifyOnly -and (Test-OverlayRunning)) {
     Write-Host 'NightRun5 уже запущен. Нажми F10 в игре и запусти команду снова.' -ForegroundColor Yellow
     if ($KeepConsole) { Read-Host 'Enter для выхода' }
     exit 1
@@ -198,10 +256,11 @@ if ($PSScriptRoot) {
         $scriptRootCmp.StartsWith($tempRootCmp + '\', [StringComparison]::OrdinalIgnoreCase)
     )
     if (-not $inTemp) {
+        # build/ and publish/ win over a possibly stale copy in the root.
         foreach ($candidate in @(
-            (Join-Path $scriptRoot $dllName),
-            (Join-Path $scriptRoot ('build\' + $dllName)),
-            (Join-Path $scriptRoot ('publish\' + $dllName))
+            (Join-Path $scriptRoot ('build\' + $DllName)),
+            (Join-Path $scriptRoot ('publish\' + $DllName)),
+            (Join-Path $scriptRoot $DllName)
         )) {
             if (Test-Path -LiteralPath $candidate -PathType Leaf) {
                 $localDll = $candidate
@@ -210,8 +269,8 @@ if ($PSScriptRoot) {
         }
     }
 }
-$explicitUrl = $PSBoundParameters.ContainsKey('DllUrl')
 
+$source = ''
 if ($DllPath) {
     if (-not (Test-Path -LiteralPath $DllPath -PathType Leaf)) {
         Write-Host ('Не найден DLL: ' + $DllPath) -ForegroundColor Red
@@ -219,49 +278,45 @@ if ($DllPath) {
         exit 1
     }
     Copy-Item -LiteralPath $DllPath -Destination $tempDll -Force
-} elseif ($localDll -and -not $explicitUrl) {
+    $source = 'DllPath: ' + $DllPath
+} elseif ($localDll -and -not $DllUrl) {
     # Local build: useful before publishing to GitHub and while testing a
     # freshly compiled NightRun5.dll.
     Copy-Item -LiteralPath $localDll -Destination $tempDll -Force
+    $source = 'local: ' + $localDll
 } else {
     try {
-        # The API fallback is only safe when the URL comes from -Repo/-Branch.
-        # A custom -DllUrl may point to another repository entirely.
-        $apiRepo = if ($explicitUrl) { '' } else { $Repo }
-        $source = Get-RemoteDll -Url $DllUrl -Destination $tempDll `
-            -ApiRepo $apiRepo -ApiBranch $Branch -ApiPath $dllName
-        if ($source -ne $DllUrl) {
-            Write-Host ('DLL скачана через резервный адрес: ' + $source) -ForegroundColor DarkGray
-        }
+        Write-Host ('Скачиваю ' + $DllName + '...') -ForegroundColor DarkGray
+        $source = 'URL: ' + (Get-RemoteDll -Destination $tempDll)
     } catch {
         Remove-Item -LiteralPath $tempDll -Force -ErrorAction SilentlyContinue
-        Write-Host ('Не удалось скачать ' + $dllName + ': ' + $_.Exception.Message) -ForegroundColor Red
-        Write-Host "URL: $DllUrl" -ForegroundColor DarkGray
-        if ($DllUrl -match 'CHANGE_ME') {
-            Write-Host 'Укажи реальную ссылку в $DllUrl (начало NightRun5.ps1).' -ForegroundColor Yellow
-        }
+        Write-Host ('Не удалось скачать ' + $DllName + ':') -ForegroundColor Red
+        Write-Host $_.Exception.Message -ForegroundColor Red
+        Write-Host ('Проверь VPN/прокси/антивирус и повтори запуск.') -ForegroundColor Yellow
         if ($KeepConsole) { Read-Host 'Enter для выхода' }
         exit 1
     }
 }
 
 $downloaded = Get-Item -LiteralPath $tempDll -ErrorAction SilentlyContinue
-if (-not $downloaded -or $downloaded.Length -lt 300000) {
+if (-not $downloaded) {
     Remove-Item -LiteralPath $tempDll -Force -ErrorAction SilentlyContinue
-    Write-Host ('Скачанный файл не похож на ' + $dllName + '. Проверь DllUrl.') -ForegroundColor Red
+    Write-Host ('Файл ' + $DllName + ' не найден после загрузки.') -ForegroundColor Red
+    if ($KeepConsole) { Read-Host 'Enter для выхода' }
+    exit 1
+}
+
+try {
+    Assert-NightRun5Dll -Path $tempDll
+} catch {
+    Remove-Item -LiteralPath $tempDll -Force -ErrorAction SilentlyContinue
+    Write-Host ('Скачанный файл не похож на ' + $DllName + ': ' + $_.Exception.Message) -ForegroundColor Red
     if ($KeepConsole) { Read-Host 'Enter для выхода' }
     exit 1
 }
 
 if ($VerifyOnly) {
     $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $tempDll).Hash
-    $source = if ($DllPath) {
-        'DllPath: ' + $DllPath
-    } elseif ($localDll -and -not $explicitUrl) {
-        'local: ' + $localDll
-    } else {
-        'URL: ' + $DllUrl
-    }
     Write-Host ('OK: ' + $source)
     Write-Host ('DLL: ' + $tempDll)
     Write-Host ('Size: ' + $downloaded.Length)
@@ -304,40 +359,33 @@ try {
 # retry: a single shot can lose the race with UAC or a slow unmount and leave
 # a 1 MB temp copy behind.
 $env:NIGHTRUN5_CLEANUP_DLL = $tempDll
-$env:NIGHTRUN5_CLEANUP_PID = [string]$process.Id
 $cleanup = @'
 $ErrorActionPreference = 'SilentlyContinue'
 $path = $env:NIGHTRUN5_CLEANUP_DLL
-$waitPid = 0
-[void][int]::TryParse($env:NIGHTRUN5_CLEANUP_PID, [ref]$waitPid)
 if (-not $path) { exit 0 }
 
-# Wait until rundll32 has mapped the DLL. An exclusive open fails while the
-# image is loaded, so this avoids deleting the file before a slow injection.
+# Wait up to 2 minutes for rundll32 to map the image. While the image is
+# mapped, an exclusive open fails; that is the signal the launch succeeded.
 $mapped = $false
-for ($i = 0; $i -lt 300; $i++) {
+for ($i = 0; $i -lt 600; $i++) {
     if (-not (Test-Path -LiteralPath $path)) { exit 0 }
     try {
         $stream = [IO.File]::Open($path, [IO.FileMode]::Open,
             [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
-        $stream.Close()
+        $stream.Dispose()
     } catch {
         $mapped = $true
-        break
-    }
-    if ($waitPid -gt 0 -and -not (Get-Process -Id $waitPid -ErrorAction SilentlyContinue)) {
         break
     }
     Start-Sleep -Milliseconds 200
 }
 if (-not $mapped) {
-    # UAC can return a different process object. Give the real rundll32 one
-    # short grace period; if it never maps the DLL, this was a failed launch.
-    Start-Sleep -Seconds 5
+    # The launch failed or UAC was cancelled; nothing is using the file.
+    Start-Sleep -Seconds 3
 }
-if ($waitPid -gt 0) {
-    Wait-Process -Id $waitPid -ErrorAction SilentlyContinue
-}
+
+# Retry for up to 24 hours: Windows unlocks the file only after the overlay
+# exits, and F10 may be pressed much later.
 for ($i = 0; $i -lt 43200; $i++) {
     if (-not (Test-Path -LiteralPath $path)) { exit 0 }
     try {
@@ -351,11 +399,11 @@ for ($i = 0; $i -lt 43200; $i++) {
 $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($cleanup))
 try {
     Start-Process -FilePath 'powershell.exe' -ArgumentList @(
-        '-NoProfile', '-WindowStyle', 'Hidden', '-EncodedCommand', $encoded
+        '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', $encoded
     ) -WindowStyle Hidden | Out-Null
 } catch {
 }
-Remove-Item Env:\NIGHTRUN5_CLEANUP_DLL, Env:\NIGHTRUN5_CLEANUP_PID -ErrorAction SilentlyContinue
+Remove-Item Env:\NIGHTRUN5_CLEANUP_DLL -ErrorAction SilentlyContinue
 
 if (-not $KeepConsole) {
     Close-LaunchConsole
