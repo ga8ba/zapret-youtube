@@ -1,4 +1,4 @@
-# NightRun5 one-command loader.
+﻿# NightRun5 one-command loader.
 #
 # Publish in the repository root (branch main):
 #   NightRun5.ps1
@@ -40,7 +40,7 @@ function Assert-NightRun5Dll {
 
     $file = Get-Item -LiteralPath $Path -ErrorAction Stop
     if ($file.Length -lt 300000) {
-        throw ('файл слишком маленький: ' + $file.Length + ' байт')
+        throw ('file is too small: ' + $file.Length + ' bytes')
     }
 
     $stream = [IO.File]::OpenRead($Path)
@@ -48,7 +48,7 @@ function Assert-NightRun5Dll {
         $magic = New-Object byte[] 2
         if ($stream.Read($magic, 0, 2) -ne 2 -or
             $magic[0] -ne 0x4D -or $magic[1] -ne 0x5A) {
-            throw 'файл не похож на DLL (нет заголовка MZ)'
+            throw 'file is not a DLL (missing MZ header)'
         }
     } finally {
         $stream.Dispose()
@@ -70,7 +70,7 @@ function Get-GitHubApiDll {
     $meta = Invoke-RestMethod -Uri $metaUri -Headers $headers `
         -TimeoutSec 90 -ErrorAction Stop
     if (-not $meta.sha) {
-        throw 'GitHub API не вернул sha файла'
+        throw 'GitHub API did not return file sha'
     }
 
     $blobUri = 'https://api.github.com/repos/' + $Owner + '/' + $Repository +
@@ -78,12 +78,12 @@ function Get-GitHubApiDll {
     $blob = Invoke-RestMethod -Uri $blobUri -Headers $headers `
         -TimeoutSec 90 -ErrorAction Stop
     if ($blob.encoding -ne 'base64' -or -not $blob.content) {
-        throw 'GitHub API вернул пустой файл'
+        throw 'GitHub API returned an empty file'
     }
 
     $bytes = [Convert]::FromBase64String(($blob.content -replace '\s', ''))
     if ($bytes.Length -lt 300000) {
-        throw ('файл слишком маленький: ' + $bytes.Length + ' байт')
+        throw ('file is too small: ' + $bytes.Length + ' bytes')
     }
     [IO.File]::WriteAllBytes($Destination, $bytes)
     Assert-NightRun5Dll -Path $Destination
@@ -141,7 +141,7 @@ function Get-RemoteDll {
 
     if (-not $DllUrl) {
         try {
-            Write-Host 'Пробую загрузку через GitHub API...' -ForegroundColor DarkGray
+            Write-Host 'Trying GitHub API fallback...' -ForegroundColor DarkGray
             Get-GitHubApiDll -Destination $Destination
             return 'GitHub API'
         } catch {
@@ -240,8 +240,8 @@ function Test-OverlayRunning {
 # Do not force-kill an existing overlay: if silent aim is patched, killing
 # rundll32 leaves modified bytes in the game. F10 restores them first.
 if (-not $VerifyOnly -and (Test-OverlayRunning)) {
-    Write-Host 'NightRun5 уже запущен. Нажми F10 в игре и запусти команду снова.' -ForegroundColor Yellow
-    if ($KeepConsole) { Read-Host 'Enter для выхода' }
+    Write-Host 'NightRun5 is already running. Press F10 in game and run the command again.' -ForegroundColor Yellow
+    if ($KeepConsole) { Read-Host 'Press Enter to exit' }
     exit 1
 }
 
@@ -279,8 +279,8 @@ if ($PSScriptRoot) {
 $source = ''
 if ($DllPath) {
     if (-not (Test-Path -LiteralPath $DllPath -PathType Leaf)) {
-        Write-Host ('Не найден DLL: ' + $DllPath) -ForegroundColor Red
-        if ($KeepConsole) { Read-Host 'Enter для выхода' }
+        Write-Host ('DLL not found: ' + $DllPath) -ForegroundColor Red
+        if ($KeepConsole) { Read-Host 'Press Enter to exit' }
         exit 1
     }
     Copy-Item -LiteralPath $DllPath -Destination $tempDll -Force
@@ -292,14 +292,14 @@ if ($DllPath) {
     $source = 'local: ' + $localDll
 } else {
     try {
-        Write-Host ('Скачиваю ' + $DllName + '...') -ForegroundColor DarkGray
+        Write-Host ('Downloading ' + $DllName + '...') -ForegroundColor DarkGray
         $source = 'URL: ' + (Get-RemoteDll -Destination $tempDll)
     } catch {
         Remove-Item -LiteralPath $tempDll -Force -ErrorAction SilentlyContinue
-        Write-Host ('Не удалось скачать ' + $DllName + ':') -ForegroundColor Red
+        Write-Host ('Failed to download ' + $DllName + ':') -ForegroundColor Red
         Write-Host $_.Exception.Message -ForegroundColor Red
-        Write-Host ('Проверь VPN/прокси/антивирус и повтори запуск.') -ForegroundColor Yellow
-        if ($KeepConsole) { Read-Host 'Enter для выхода' }
+        Write-Host 'Check VPN/proxy/antivirus and try again.' -ForegroundColor Yellow
+        if ($KeepConsole) { Read-Host 'Press Enter to exit' }
         exit 1
     }
 }
@@ -307,8 +307,8 @@ if ($DllPath) {
 $downloaded = Get-Item -LiteralPath $tempDll -ErrorAction SilentlyContinue
 if (-not $downloaded) {
     Remove-Item -LiteralPath $tempDll -Force -ErrorAction SilentlyContinue
-    Write-Host ('Файл ' + $DllName + ' не найден после загрузки.') -ForegroundColor Red
-    if ($KeepConsole) { Read-Host 'Enter для выхода' }
+    Write-Host ('File ' + $DllName + ' was not found after download.') -ForegroundColor Red
+    if ($KeepConsole) { Read-Host 'Press Enter to exit' }
     exit 1
 }
 
@@ -316,8 +316,8 @@ try {
     Assert-NightRun5Dll -Path $tempDll
 } catch {
     Remove-Item -LiteralPath $tempDll -Force -ErrorAction SilentlyContinue
-    Write-Host ('Скачанный файл не похож на ' + $DllName + ': ' + $_.Exception.Message) -ForegroundColor Red
-    if ($KeepConsole) { Read-Host 'Enter для выхода' }
+    Write-Host ('Downloaded file is not ' + $DllName + ': ' + $_.Exception.Message) -ForegroundColor Red
+    if ($KeepConsole) { Read-Host 'Press Enter to exit' }
     exit 1
 }
 
@@ -347,7 +347,7 @@ try {
     }
 } catch {
     Remove-Item -LiteralPath $tempDll -Force -ErrorAction SilentlyContinue
-    $message = 'Не удалось запустить rundll32: ' + $_.Exception.Message
+    $message = 'Failed to start rundll32: ' + $_.Exception.Message
     if ($KeepConsole) {
         Write-Host $message -ForegroundColor Red
     } else {
