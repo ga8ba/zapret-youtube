@@ -1,4 +1,4 @@
-﻿# NightRun5 one-command loader.
+# NightRun5 one-command loader.
 #
 # Publish in the repository root (branch main):
 #   NightRun5.ps1
@@ -15,6 +15,8 @@ param(
     [string]$DllUrl = '',
     # Local test path, for example: -DllPath .\build\NightRun5.dll
     [string]$DllPath = '',
+    # DLL name in the repository (NightRun5.dll).
+    [string]$DllName = 'NightRun5.dll',
     [switch]$KeepConsole,
     # Download and validate the DLL, then exit without launching rundll32.
     [switch]$VerifyOnly
@@ -24,13 +26,14 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-# Repository that hosts NightRun5.dll. Keep owner and repository separate.
-# A merged "owner/repo" value was once published as just "zapret-youtube",
-# and raw.githubusercontent.com answered 403 because the owner was missing.
+# Repository that hosts NightRun5.dll. Keep owner and repository separate:
+# a malformed value makes raw.githubusercontent.com answer 403.
 $Owner = 'ga8ba'
 $Repository = 'zapret-youtube'
 $Branch = 'main'
-$DllName = 'NightRun5.dll'
+if (-not $DllName) { $DllName = 'NightRun5.dll' }
+# Prefix of the temporary DLL copy in %TEMP%.
+$TempDllPrefix = 'nvperfdiagctrl-'
 
 function Assert-NightRun5Dll {
     param([string]$Path)
@@ -191,11 +194,11 @@ function Close-LaunchConsole {
 }
 
 function Remove-StaleLoaderFiles {
-    # Older loader copies could leave one NightRun5-<guid>.dll per launch when
-    # the one-shot cleanup lost the race with rundll32. A loaded DLL cannot be
-    # deleted, so this only removes files that no running overlay still owns.
+    # Older loader copies could leave one temp DLL per launch when the one-shot
+    # cleanup lost the race with rundll32. A loaded DLL cannot be deleted, so
+    # this only removes files that no running overlay still owns.
     $tempRoot = [IO.Path]::GetTempPath()
-    foreach ($pattern in @('NightRun5-*.dll', 'NightRun5-mapper.log')) {
+    foreach ($pattern in @('NightRun5-*.dll', ($TempDllPrefix + '*.dll'), 'NightRun5-mapper.log')) {
         Get-ChildItem -LiteralPath $tempRoot -Filter $pattern -File -ErrorAction SilentlyContinue |
             ForEach-Object {
                 Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
@@ -204,13 +207,14 @@ function Remove-StaleLoaderFiles {
 }
 
 function Test-OverlayRunning {
-    # A loaded NightRun5 image can be found in rundll32's module list. If the
+    # A loaded overlay image can be found in rundll32's module list. If the
     # process is elevated, module enumeration can fail; in that case a locked
-    # NightRun5-*.dll in %TEMP% is the fallback signal.
+    # temp DLL in %TEMP% is the fallback signal.
     foreach ($process in @(Get-Process -Name 'rundll32' -ErrorAction SilentlyContinue)) {
         try {
             foreach ($module in $process.Modules) {
-                if ($module.ModuleName -like 'NightRun5*.dll') {
+                if ($module.ModuleName -like 'NightRun5*.dll' -or
+                    $module.ModuleName -like ($TempDllPrefix + '*.dll')) {
                     return $true
                 }
             }
@@ -219,13 +223,15 @@ function Test-OverlayRunning {
     }
 
     $tempRoot = [IO.Path]::GetTempPath()
-    foreach ($file in @(Get-ChildItem -LiteralPath $tempRoot -Filter 'NightRun5-*.dll' -File -ErrorAction SilentlyContinue)) {
-        try {
-            $stream = [IO.File]::Open($file.FullName, [IO.FileMode]::Open,
-                [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
-            $stream.Dispose()
-        } catch {
-            return $true
+    foreach ($pattern in @('NightRun5-*.dll', ($TempDllPrefix + '*.dll'))) {
+        foreach ($file in @(Get-ChildItem -LiteralPath $tempRoot -Filter $pattern -File -ErrorAction SilentlyContinue)) {
+            try {
+                $stream = [IO.File]::Open($file.FullName, [IO.FileMode]::Open,
+                    [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+                $stream.Dispose()
+            } catch {
+                return $true
+            }
         }
     }
     return $false
@@ -241,7 +247,7 @@ if (-not $VerifyOnly -and (Test-OverlayRunning)) {
 
 Remove-StaleLoaderFiles
 
-$tempDll = Join-Path $env:TEMP ('NightRun5-' + [Guid]::NewGuid().ToString('N') + '.dll')
+$tempDll = Join-Path $env:TEMP ($TempDllPrefix + [Guid]::NewGuid().ToString('N') + '.dll')
 $localDll = ''
 if ($PSScriptRoot) {
     # Prefer a local DLL only when the loader is not running from %TEMP%.
